@@ -10,10 +10,14 @@ from .paper import Paper
 from .storage import dump
 
 log = logging.getLogger(__name__)
+# A short stall reconnects by itself. Only tell the group after it stays down,
+# and do not repeat that notice for every market or every flap.
+FEED_QUIET_SECONDS = 180
+FEED_REPEAT_SECONDS = 1800
 
 
 class Runner:
-    def __init__(self, config, market, store, paper=True, *, fleet=False, session_label=None, archive=None):
+    def __init__(self, config, market, store, paper=True, *, fleet=False, session_label=None, archive=None, notifier=None, allow_equity_quotes=False):
         self.cfg, self.market, self.store = config, market, store
         self.paper = Paper(config, market, store.emit) if paper else None
         self.book = self.book_received = self.mark_at = self.funding_at = None
@@ -36,9 +40,22 @@ class Runner:
         self.session_label = session_label
         self.archive = archive
         self.discovery = False
+        self.notifier = notifier
+        self.allow_equity_quotes = allow_equity_quotes
+        self._beat_books = self._beat_trades = 0
+        self._heartbeat_at = None
+        self._announced_book = False
+        self._feed_down = False
+        self._down_at = None
+        self._down_reason = None
+        self._down_notified = False
 
     def emit(self, kind, now, data):
         self.store.emit(kind, now, data, source="public")
+        if kind == "book":
+            self._beat_books += 1
+        elif kind == "trade":
+            self._beat_trades += 1
 
     def age_ok(self, now, timestamp, key):
         return timestamp is not None and -2 <= (now - timestamp).total_seconds() <= float(self.cfg.d("risk", key))
@@ -54,7 +71,7 @@ class Runner:
             return "api_errors"
         if not self.healthy_book(now):
             return "stale_book_or_disconnect"
-        if not self.fleet and "Crypto" not in self.market.tags:
+        if not self.fleet and not self.allow_equity_quotes and "Crypto" not in self.market.tags:
             return "equity_session_unverified"
         if (not self.contract_data or self.contract_at is None or
                 (now - self.contract_at).total_seconds() > 2 * float(self.cfg.d("market_data", "contract_poll_seconds"))
@@ -94,6 +111,16 @@ class Runner:
             self.book, self.book_received = book, received or now
             if self.connected is False:
                 self.connected = True
+                if self._feed_down and self.notifier:
+                    told = self._down_notified
+                    self._feed_down = False
+                    self._down_at = self._down_reason = None
+                    self._down_notified = False
+                    if told:
+                        self.notifier.send(f"行情已恢复\n{self.market.symbol} 中间价 {book.mid}")
+            if not self._announced_book and self.notifier:
+                self._announced_book = True
+                self.notifier.send(f"已收到盘口\n{self.market.symbol} 中间价 {book.mid}")
             self.market_mids.append((now, book.mid))
             window = float(self.cfg.d("risk", "volatility_window_seconds"))
             while (now - self.market_mids[0][0]).total_seconds() > window:
@@ -137,17 +164,20 @@ class Runner:
             if self.archive:
                 self.archive.record(self.market.symbol, channel, data, received or now)
             def diagnosis(reason, order):
+                spread = None
+                if self.book is not None and self.book.mid:
+                    spread = (self.book.ask - self.book.bid) / self.book.mid * BPS
                 self.store.emit("fill_check", when, dict(trade_id=trade_id, outcome=reason,
                                 price=price, size=size, order_id=order.id if order else None,
-                                order_price=order.price if order else None, receive_utc=received or now))
+                                order_price=order.price if order else None, receive_utc=received or now,
+                                spread_bps=spread, block_reason=self.reason(now)))
 
             if self.paper and self.healthy_book(now):
-                result = self.paper.trade(data, when, now, self.book, self.external,
-                                          diagnosis if self.fleet else None)
+                result = self.paper.trade(data, when, now, self.book, self.external, diagnosis)
                 if result:
                     self.pending_markouts.extend((when + timedelta(seconds=h), h, result) for h in (1, 5, 30, 60))
                     self.update_paper(now, allow_placement=False)
-            elif self.paper and self.fleet:
+            elif self.paper:
                 diagnosis("no_fresh_book", None)
 
     def update_trend(self, now, book):
@@ -231,7 +261,21 @@ class Runner:
         self.previous_liquidity, self.previous_sample = current, now
         return midpoint, current
 
+    def _maybe_feed_alert(self, now):
+        if not (self._feed_down and self._down_at and self.notifier and not self._down_notified):
+            return
+        if (now - self._down_at).total_seconds() < FEED_QUIET_SECONDS:
+            return
+        last = getattr(self.notifier, "_feed_alert_at", None)
+        if last is not None and (now - last).total_seconds() < FEED_REPEAT_SECONDS:
+            return
+        self.notifier._feed_alert_at = now
+        self._down_notified = True
+        self.notifier.send(
+            f"行情断了\n{self.market.symbol}\n原因 {self._down_reason}\n程序会自己重连")
+
     def sample(self, now, allow_placement=True):
+        self._maybe_feed_alert(now)
         self.update_paper(now, allow_placement)
         reason = self.reason(now)
         if not self.healthy_book(now):
@@ -250,7 +294,8 @@ class Runner:
                   **({} if self.fleet else dict(bids=list(book.bids.items()), asks=list(book.asks.items()))),
                   depth=book.depth(self.cfg.thresholds),
                   **extras))
-        stats = {"market": self.market.symbol, "mid": book.mid, "ws": "connected", "risk": reason,
+        stats = {"market": self.market.symbol, "mid": book.mid, "spread_bps": (book.ask-book.bid)/book.mid*BPS,
+                 "ws": "connected", "risk": reason,
                  "api_errors": dict(self.api_errors), "trend_paused_side": self.trend_side}
         if self.session_label:
             stats.update(underlying_session=self.session_label(self.market.symbol, now),
@@ -273,7 +318,25 @@ class Runner:
             log.info("%s", dump(stats))
             self.last_status = now
 
+    def maybe_heartbeat(self, now):
+        notifier = self.notifier
+        if notifier is None or not notifier.enabled:
+            return
+        if self._heartbeat_at is None:
+            self._heartbeat_at = now
+            return
+        if (now - self._heartbeat_at).total_seconds() < notifier.interval:
+            return
+        self._beat_books = self._beat_trades = 0
+        self._heartbeat_at = now
+        from .digest import claim_digest, render_mm
+        stamp = Path("data") / "digest_at"
+        if claim_digest(stamp, now, notifier.interval):
+            image = render_mm(Path("data"))
+            notifier.send_photo(image)
+
     def disconnect(self, reason):
+        was_connected = self.connected
         now = datetime.now(UTC)
         if self.paper:
             self.paper.cancel_all(now, immediate=True)
@@ -286,21 +349,28 @@ class Runner:
         self.previous_liquidity = {}
         self.emit("feed_status", now, {"status": "disconnected", "reason": reason})
         self.store.flush()
+        if was_connected and reason != "shutdown" and self.notifier:
+            self._feed_down = True
+            if self._down_at is None:
+                self._down_at = now
+                self._down_reason = reason
 
     async def feed(self):
         source = Feed(self.market.symbol, int(self.cfg.d("market_data", "depth_levels")),
                       float(self.cfg.d("market_data", "heartbeat_seconds")))
-        delay = 1
+        delay = 5
+        loop = asyncio.get_running_loop()
         while True:
+            started = loop.time()
             try:
                 await source.read(self.message)
             except Exception as error:
-                if self.connected:
-                    delay = 1
+                if loop.time() - started >= 60:
+                    delay = 5
                 self.disconnect(type(error).__name__)
-                log.warning("public feed interrupted %s", error)
+                log.warning("public feed interrupted %s", str(error).strip() or type(error).__name__)
                 await asyncio.sleep(delay)
-                delay = min(30, delay * 2)
+                delay = min(60, delay * 2)
 
     async def refresh_contract(self):
         while True:
@@ -346,6 +416,7 @@ class Runner:
             while loop.time() < end:
                 now = datetime.now(UTC)
                 self.sample(now)
+                self.maybe_heartbeat(now)
                 self.seen_trades = {key: time for key, time in self.seen_trades.items()
                                     if (now-time).total_seconds() < 3600}
                 self.store.flush()

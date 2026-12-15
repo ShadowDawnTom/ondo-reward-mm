@@ -38,6 +38,7 @@ class Paper:
         self.last_place = {}
         self.positions = []
         self.settlement_ids = set()
+        self.cooldown_until = None
 
     def unrealized(self, mark):
         return self.qty * (mark - self.entry)
@@ -127,6 +128,14 @@ class Paper:
             self.cancel_all(now)
             self.advance(now, book, allow_activation=False, mark=mark)
             return
+        if self.cooldown_until and now < self.cooldown_until and self.qty == 0:
+            self.cancel_all(now)
+            self.advance(now, book, allow_activation=False, mark=mark)
+            return
+        if self.config.max_adverse_bps and self._adverse_bps(mark) >= self.config.max_adverse_bps:
+            self._force_exit(now, book)
+            self.advance(now, book, allow_activation=False, mark=mark)
+            return
         self.advance(now, book, allow_activation=False, mark=mark)
         s = self.config
         mid = book.mid
@@ -135,13 +144,20 @@ class Paper:
         target = s.d("strategy", "target_distance_bps")
         ratio = self.qty * mark / s.d("inventory", "max_inventory_usd")
         price_skew = min(D(1), max(-D(1), ratio)) * s.inventory_price_skew
+        reduce_only = self.qty != 0
         for side, sign in (("buy", D(1)), ("sell", D(-1))):
             order = self.orders.get(side)
-            if trend and (side == trend or sign * self.qty >= 0):
+            reducing = reduce_only and sign * self.qty < 0
+            # A pause blocks new risk. The reducing quote stays up so a favorable move can flatten.
+            if trend and not reducing and (side == trend or sign * self.qty >= 0):
                 if order:
                     self.cancel(order, now, reason="one_way_pause")
                 continue
-            reduction_limit = abs(self.qty) if trend else None
+            if reduce_only and not reducing:
+                if order:
+                    self.cancel(order, now, reason="inventory_reduce_only")
+                continue
+            reduction_limit = abs(self.qty) if trend or reduce_only else None
             offset = sign * price_skew
             side_low = min(high, max(low, low + offset))
             side_high = min(high, max(low, high + offset))
@@ -162,7 +178,17 @@ class Paper:
             if offset and distance(price, mid) > side_high:
                 inward = ROUND_CEILING if sign > 0 else ROUND_FLOOR
                 price = round_step(mid * (1 - sign * side_high / BPS), self.market.tick, inward)
+            spread_bps = (book.ask - book.bid) / mid * BPS
             if price <= 0 or self.crossing(side, price, book) or not side_low <= distance(price, mid) <= side_high:
+                if price <= 0:
+                    skip_reason = "non_positive_price"
+                elif self.crossing(side, price, book):
+                    skip_reason = "spread_would_cross"
+                else:
+                    skip_reason = "outside_quote_band"
+                self.emit("quote_skip", now, dict(
+                    side=side, reason=skip_reason, spread_bps=spread_bps, bid=book.bid, ask=book.ask,
+                    mid=mid, target_bps=side_target))
                 continue
             skew = max(ZERO, 1 - sign * ratio) if s.raw["inventory"]["enable_size_skew"] else D(1)
             size = min(s.d("strategy", "base_order_size_usd") * skew / price,
@@ -210,37 +236,66 @@ class Paper:
         if fill <= 0:
             skip("queue_ahead" if quantity == consumed else "less_than_lot_after_queue")
             return
+        result = self._account_fill(side, order.price, fill, when, book, external, "maker", None,
+                                     order=order, trade_id=trade["id"], log_at=received)
+        skip("filled")
+        return result
+
+    def _adverse_bps(self, mark):
+        if self.qty == 0 or self.entry == 0 or not mark:
+            return ZERO
+        direction = D(1) if self.qty > 0 else D(-1)
+        return (self.entry - mark) / self.entry * BPS * direction
+
+    def _force_exit(self, now, book):
+        side = "sell" if self.qty > 0 else "buy"
+        price = book.bid if side == "sell" else book.ask
+        self.cancel_all(now, immediate=True)
+        self._account_fill(side, price, abs(self.qty), now, book, None, "taker", "adverse_stop",
+                           trade_id=uuid4().hex)
+        self.cooldown_until = now + timedelta(seconds=self.config.trend_hold)
+
+    def _account_fill(self, side, price, fill, when, book, external, liquidity, reason, order=None,
+                      trade_id=None, log_at=None):
         before = self.qty
         delta = fill if side == "buy" else -fill
         realized = ZERO
         if before * delta < 0:
             direction = D(1) if before > 0 else D(-1)
-            realized = min(abs(before), fill) * (order.price - self.entry) * direction
+            realized = min(abs(before), fill) * (price - self.entry) * direction
         self.qty += delta
         if before * delta >= 0:
-            self.entry = (self.entry * abs(before) + order.price * fill) / abs(self.qty)
+            self.entry = (self.entry * abs(before) + price * fill) / abs(self.qty)
         elif before * self.qty < 0:
-            self.entry = order.price
+            self.entry = price
         elif self.qty == 0:
             self.entry = ZERO
-        notional = order.price * fill
-        fee = notional * self.market.maker_fee
-        self.fees += max(ZERO, fee)
-        self.rebates += max(ZERO, -fee)
+        notional = price * fill
+        if liquidity == "taker":
+            rate = self.config.taker_fee_rate
+        else:
+            rate = self.config.maker_fee_rate if self.config.maker_fee_rate is not None else self.market.maker_fee
+        raw_fee = notional * rate
+        fee = max(ZERO, raw_fee)
+        # A negative maker rate is the volume-tier rebate. A referral discount is a
+        # separate credit on a positive fee, and does not stack onto a zero or negative rate.
+        rebate = max(ZERO, -raw_fee) + fee * self.config.referral_rebate_fraction
+        self.fees += fee
+        self.rebates += rebate
         self.realized += realized
         self.volume += notional
         self.positions.append((when, self.qty))
-        order.remaining -= fill
-        if not order.remaining:
-            order.status = "filled"
-            self.orders.pop(side)
-        self.log_order(order, received)
-        result = dict(trade_id=trade["id"], order_id=order.id, side=side, price=order.price, quantity=fill,
-                      notional=notional, liquidity="maker", fee=max(ZERO, fee), rebate=max(ZERO, -fee),
+        if order is not None:
+            order.remaining -= fill
+            if not order.remaining:
+                order.status = "filled"
+                self.orders.pop(side, None)
+            self.log_order(order, log_at or when)
+        result = dict(trade_id=trade_id, order_id=order.id if order else None, side=side, price=price,
+                      quantity=fill, notional=notional, liquidity=liquidity, fee=fee, rebate=rebate,
                       realized_price_pnl=realized, position_before=before, position_after=self.qty,
-                      mid_at_fill=book.mid, external_at_fill=external)
+                      mid_at_fill=book.mid, external_at_fill=external, reason=reason)
         self.emit("fill", when, result)
-        skip("filled")
         return result
 
     def settle(self, when, interval, rate, mark):

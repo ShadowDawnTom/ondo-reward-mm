@@ -96,8 +96,9 @@ async def serve(config, directory, seconds):
                         float(config.d("market_data", "heartbeat_seconds")))
             def dispatch(channel, data, sent, received, received_ns):
                 mailboxes[data["market"]].put(channel, data, sent, received, received_ns)
-            delay = 5
+            delay = 10
             while True:
+                started = loop.time()
                 try:
                     await feed.read(dispatch, timed=True)
                 except Exception as error:
@@ -106,6 +107,8 @@ async def serve(config, directory, seconds):
                         mailboxes[symbol].put("disconnect", {"reason": type(error).__name__},
                                               now, now, perf_counter_ns())
                     log.warning("group feed interrupted markets=%s error=%s", tuple(indexed), error)
+                    if loop.time() - started >= 60:
+                        delay = 10
                     limited = getattr(getattr(error, "response", None), "status_code", None) == 429
                     await asyncio.sleep(max(delay, 30) if limited else delay)
                     delay = min(90, delay*2)
@@ -197,12 +200,23 @@ async def serve(config, directory, seconds):
 async def graceful(config, directory, seconds):
     task = asyncio.create_task(serve(config, directory, seconds))
     loop = asyncio.get_running_loop()
+    # Windows ProactorEventLoop rejects add_signal_handler. Ctrl+C still
+    # interrupts the process; a finite --seconds run does not need it.
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, task.cancel)
+        try:
+            loop.add_signal_handler(sig, task.cancel)
+        except NotImplementedError:
+            break
     try:
         await task
     except asyncio.CancelledError:
         pass
+    finally:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.remove_signal_handler(sig)
+            except NotImplementedError:
+                break
 
 
 def main():

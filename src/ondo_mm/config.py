@@ -39,13 +39,14 @@ class Config:
                 if self.d(group, key) <= 0:
                     raise ValueError(f"{group}.{key} must be positive")
         self.inventory_price_skew = decimal(self.raw["inventory"].get("price_skew_bps", 0))
+        self.max_adverse_bps = decimal(self.raw["inventory"].get("max_adverse_bps", 0))
         trend = self.raw["strategy"].get("one_way_pause", {})
         self.trend_trigger = decimal(trend.get("trigger_bps", 0))
         self.trend_window = float(decimal(trend.get("window_seconds", 30)))
         self.trend_hold = float(decimal(trend.get("hold_seconds", 15)))
-        if (self.inventory_price_skew < 0 or self.trend_trigger < 0
+        if (self.inventory_price_skew < 0 or self.max_adverse_bps < 0 or self.trend_trigger < 0
                 or not 0 < self.trend_window < float("inf") or not 0 < self.trend_hold < float("inf")):
-            raise ValueError("invalid inventory price skew or one-way pause settings")
+            raise ValueError("invalid inventory price skew, adverse stop, or one-way pause settings")
         if self.capital <= 0 or decimal(self.raw["leverage"]) < 1:
             raise ValueError("invalid capital or leverage")
         if self.raw["risk"]["cancel_on_disconnect"] is not True or self.raw["risk"]["self_trade_prevention"] is not True:
@@ -56,6 +57,19 @@ class Config:
         self.minimum = decimal(minimum) if minimum is not None else D(0)
         if self.minimum < 0:
             raise ValueError("invalid paper minimum notional")
+        quoted = self.raw["paper"].get("maker_fee_bps")
+        self.maker_fee_rate = None if quoted is None else decimal(quoted) / D(10000)
+        if self.maker_fee_rate is not None and self.maker_fee_rate < 0:
+            raise ValueError("invalid maker fee")
+        self.referral_rebate_fraction = decimal(self.raw["paper"].get("referral_rebate_fraction", 0))
+        if not 0 <= self.referral_rebate_fraction <= 1:
+            raise ValueError("invalid referral rebate")
+        taker_bps = self.raw["paper"].get("taker_fee_bps")
+        self.taker_fee_rate = None if taker_bps is None else decimal(taker_bps) / D(10000)
+        if self.taker_fee_rate is not None and self.taker_fee_rate < 0:
+            raise ValueError("invalid taker fee")
+        if self.max_adverse_bps and not self.taker_fee_rate:
+            raise ValueError("adverse stop needs a taker fee")
 
     @property
     def capital(self):

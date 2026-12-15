@@ -18,8 +18,9 @@ def dump(data):
 class Store:
     def __init__(self, path: Path, market: str, mode: str):
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(path, timeout=30)
         self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA busy_timeout=30000")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, market TEXT NOT NULL,
