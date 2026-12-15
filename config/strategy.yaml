@@ -11,13 +11,15 @@ strategy:
   post_only: true
   min_refresh_interval_ms: 1000
   one_way_pause:
-    trigger_bps: 25
-    window_seconds: 30
-    hold_seconds: 15
+    trigger_bps: 8
+    window_seconds: 15
+    hold_seconds: 60
 inventory:
-  max_inventory_usd: 300
+  max_inventory_usd: 120
   enable_size_skew: true
   price_skew_bps: 1.5
+  # Flat at the touch once mark is this far through the entry. 3x the 4bp quote.
+  max_adverse_bps: 12
 risk:
   max_gross_exposure_usd: 500
   max_order_notional_usd: 100
@@ -41,6 +43,8 @@ paper:
   placement_latency_ms: 100
   cancel_latency_ms: 100
   min_order_notional_usd: null
+  referral_rebate_fraction: 0.20
+  taker_fee_bps: 5
 market_data:
   depth_levels: 100
   sample_seconds: 1

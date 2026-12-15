@@ -60,6 +60,7 @@ def test_touch_is_not_fill_keep_queue_and_exact_tick():
     assert fill["quantity"] == D(".0003")
     assert 0 < buy.remaining < buy.size
     assert paper.fees == D(".0003") * buy.price * MARKET.maker_fee
+    assert paper.rebates == paper.fees * D("0.20")
     assert paper.qty == D(".0003")
 
 
@@ -80,15 +81,13 @@ def test_cancel_race_blocks_duplicate_and_counts_pending():
 
 def test_inventory_and_gross_margin_all_fill_scenarios():
     paper, _, active = setup()
-    paper.qty = D(".0055")
+    paper.qty = D(".003")
     paper.entry = D(50000)
-    assert paper.orders["buy"].remaining > paper.capacity("buy", D(49980), D(50000), paper.orders["buy"])
     paper.tick(active, book(), D(50000), None)
     assert paper.orders["buy"].status == "cancel_pending"
     paper.tick(active + timedelta(seconds=2), book(), D(50000), None)
-    for side, sign in (("buy", 1), ("sell", -1)):
-        qty = paper.orders[side].remaining if side in paper.orders else D(0)
-        assert abs(paper.qty + sign * qty) * D(50020) <= D(300)
+    assert "buy" not in paper.orders
+    assert paper.orders["sell"].remaining <= paper.qty
     assert (abs(paper.qty) + sum(o.remaining for o in paper.orders.values())) * D(50020) <= 500
 
 
@@ -158,7 +157,8 @@ def test_trade_dedup_markout_and_pnl_report(tmp_path):
     daily = summaries(store.db, store.run_id)[0]
     assert daily["fills"] == 1
     assert daily["volume_usd"] == D("24.99")
-    assert daily["net_pnl_ex_reward"] == D(".01") - D("24.99")*MARKET.maker_fee
+    fee = D("24.99") * MARKET.maker_fee
+    assert daily["net_pnl_ex_reward"] == D(".01") - fee + fee * D("0.20")
     assert daily["average_markout_1s_bps"] > 0
     path = tmp_path/"rewards.csv"
     path.write_text("market,campaign_id,period_start_utc,period_end_utc,kind,status,claim_status,amount\n"
@@ -173,16 +173,17 @@ def test_trade_dedup_markout_and_pnl_report(tmp_path):
     store.close()
 
 
-@pytest.mark.parametrize(("position", "buy", "sell"), [
-    (".004", D(49975), D(50015)),
-    ("-.004", D(49985), D(50025)),
+@pytest.mark.parametrize(("position", "side", "price"), [
+    (".004", "sell", D(50015)),
+    ("-.004", "buy", D(49985)),
 ])
-def test_inventory_price_skew_moves_quotes_toward_reduction(position, buy, sell):
+def test_inventory_reduce_only_quotes_the_exit(position, side, price):
     paper = Paper(cfg(), MARKET, lambda *args: None)
     paper.qty, paper.entry = D(position), D(50000)
     paper.tick(NOW, book(), D(50000), None)
-    assert paper.orders["buy"].price == buy
-    assert paper.orders["sell"].price == sell
+    assert set(paper.orders) == {side}
+    assert paper.orders[side].price == price
+    assert paper.orders[side].remaining <= abs(paper.qty)
 
 
 @pytest.mark.parametrize(("trend", "opposite", "position"), [
@@ -217,12 +218,48 @@ def test_trend_requires_fresh_history_and_holds_until_cooldown(tmp_path):
         runner.update_trend(now, runner.book)
 
     observe(0, 50000)
-    observe(10, 49800, lag=9)
+    observe(8, 50000)
     assert runner.trend_side is None
     observe(15, 49800)
     assert runner.trend_side == "buy"
-    observe(25, 50000)
+    observe(20, 49800)
     assert runner.trend_side == "buy"
-    observe(30, 50000)
+    observe(80, 49800)
+    observe(88, 49800)
     assert runner.trend_side is None
     store.close()
+
+
+def test_favorable_trend_keeps_the_exit():
+    paper, events, active = setup()
+    paper.qty, paper.entry = D("0.0004"), D(50000)
+    paper.tick(active, book(), D(50000), None, trend="sell")
+    assert any(data.get("reason") == "one_way_pause" and data.get("side") == "buy" for _, _, data in events)
+    assert not any(data.get("reason") == "one_way_pause" and data.get("side") == "sell" for _, _, data in events)
+    later = active + timedelta(seconds=2)
+    paper.tick(later, book(), D(50000), None, trend="sell")
+    paper.tick(later + timedelta(milliseconds=110), book(), D(50000), None, trend="sell")
+    assert set(paper.orders) == {"sell"}
+    assert paper.orders["sell"].status == "resting"
+    assert paper.orders["sell"].remaining <= paper.qty
+
+
+def test_adverse_stop_flattens_at_the_touch_then_waits():
+    events = []
+    paper = Paper(cfg(), MARKET, lambda kind, now, data: events.append((kind, now, data)))
+    paper.qty, paper.entry = D(".002"), D(50040)
+    paper.tick(NOW, book(), D(50000), None)
+    assert paper.qty == D(".002")
+    assert not any(data.get("reason") == "adverse_stop" for _, _, data in events)
+    paper.entry = D(50200)
+    paper.tick(NOW + timedelta(seconds=2), book(), D(50000), None)
+    assert paper.qty == 0
+    assert paper.realized == D(".002") * (D(49999) - D(50200))
+    stopped = [data for _, _, data in events if data.get("reason") == "adverse_stop"]
+    assert len(stopped) == 1 and stopped[0]["liquidity"] == "taker" and stopped[0]["price"] == D(49999)
+    fee = D(".002") * D(49999) * D("0.0005")
+    assert paper.fees == fee and paper.rebates == fee * D("0.20")
+    paper.tick(NOW + timedelta(seconds=3), book(), D(50000), None)
+    assert paper.orders == {}
+    paper.tick(NOW + timedelta(seconds=70), book(), D(50000), None)
+    assert set(paper.orders) == {"buy", "sell"}

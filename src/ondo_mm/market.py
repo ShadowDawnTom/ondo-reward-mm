@@ -152,20 +152,26 @@ class Feed:
             next_ping = loop.time() + self.heartbeat
             pong_deadline = None
             ping_sent = last_frame = loop.time()
+            quiet_pings = 0
             while True:
                 clock = loop.time()
                 if pong_deadline is not None and clock >= pong_deadline:
-                    if last_frame <= ping_sent:
-                        raise TimeoutError("missing Ondo pong and public updates")
-                    # Some production subscriptions keep delivering updates
-                    # without returning a matching JSON pong. Each market
-                    # still needs a fresh book and references to quote.
-                    pong_deadline = None
+                    if last_frame > ping_sent:
+                        # Updates arrived without a JSON pong. The socket is alive.
+                        quiet_pings = 0
+                        pong_deadline = None
+                    else:
+                        quiet_pings += 1
+                        # One quiet interval is a stall. Two means the socket is dead.
+                        if quiet_pings >= 2:
+                            raise TimeoutError("missing Ondo pong and public updates")
+                        pong_deadline = clock + self.heartbeat
                 if clock >= next_ping:
                     await socket.send('{"op":"ping"}')
                     ping_sent = clock
                     next_ping = clock + self.heartbeat
-                    pong_deadline = clock + self.heartbeat / 2
+                    if pong_deadline is None:
+                        pong_deadline = clock + self.heartbeat
                 deadline = min(next_ping, pong_deadline or next_ping)
                 try:
                     raw = await asyncio.wait_for(socket.recv(), max(.001, deadline - loop.time()))
@@ -176,6 +182,7 @@ class Feed:
                 last_frame = loop.time()
                 kind = message["type"]
                 if kind == "pong":
+                    quiet_pings = 0
                     pong_deadline = None
                 if kind == "error":
                     raise RuntimeError(f"Ondo WebSocket error: {message}")

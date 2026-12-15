@@ -42,6 +42,7 @@ paper:
   placement_latency_ms: 100
   cancel_latency_ms: 100
   min_order_notional_usd: null
+  referral_rebate_fraction: 0.20
 market_data:
   depth_levels: 100
   sample_seconds: 1
